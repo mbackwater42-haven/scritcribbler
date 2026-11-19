@@ -202,7 +202,7 @@ def search(cfg, idx, amap, q, k=DEFAULT_K, audience="gm"):
     return [(score[j], cand[j][2]) for j in top]
 
 
-def focus(idx, text, question, n=3, keep_whole=380):
+def focus(idx, text, question, n=5, keep_whole=380):
     """Keep the n units (bullets / sentences) of a chunk that best match the question."""
     if len(text) <= keep_whole:
         return text
