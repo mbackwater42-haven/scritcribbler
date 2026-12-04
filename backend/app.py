@@ -14,21 +14,29 @@ transcript for summarizing.
                           -> { status, segments: [{start, end, text}], dropped, model }
   POST /chunk-notes       auth  JSON: { session_name, vocab?, previous_recap?, model?, chunk: {index, start, transcript} }
                           -> { status, notes }   (called during the session, once per chunk)
+                          With NOTES_DURING_SESSION=0 this returns empty notes at once (no LLM during
+                          play) and /summarize makes every chunk's notes after Stop.
   POST /summarize         auth  JSON: { session_name, duration_seconds, speakers, vocab?, previous_recap?, model?,
                                         chunks: [{index, start, transcript, notes?}] }
                           -> { status, summary (markdown) | "NO_STORY", model }
+                          Runs as a background job. A request waits up to SUMMARIZE_WAIT_S; if the job
+                          is still running it gets 503 and the recorder's retry attaches to the same job.
   GET  /kb/campaigns      auth  campaign knowledge bases available (only when CAMPAIGNKB_DIR is set)
   POST /kb/ask            auth  JSON: { campaign, question (<=500 chars), audience? ("gm"|"players"), k?, answer? }
                           -> { status, answer, model, sources: [{n, file, heading, reliability, cited, text}], seconds }
                           503 {status:"busy"} while a recap holds the GPU. GM lore Q&A: see kbclient.py.
 """
+import contextvars
+import hashlib
 import hmac
+import json
 import logging
 import os
 import re
 import tempfile
-from contextvars import ContextVar
 import threading
+import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 import numpy as np
@@ -50,6 +58,13 @@ OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
 # Ollama unloads a model after 5 idle minutes by default, so each 10-minute chunk paid the
 # full load again (notes took 114 s on a short clip). Keep it loaded across chunks.
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+# 0 = no LLM during play: /chunk-notes returns empty notes and /summarize makes them after Stop.
+# For a model too heavy to run alongside the game (mistral-small3.2 24B: ~9 min per chunk on CPU).
+NOTES_DURING_SESSION = os.getenv("NOTES_DURING_SESSION", "1") != "0"
+# The recorder gives up on a request after 60 min and retries; answer 503 before that.
+SUMMARIZE_WAIT_S = int(os.getenv("SUMMARIZE_WAIT_S", "3000"))
+# Chunk notes made inside /summarize are cached here, so a backend restart resumes the job.
+NOTES_CACHE_DIR = os.getenv("NOTES_CACHE_DIR", "notes-cache")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "small")
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE", "int8")
 WHISPER_THREADS = int(os.getenv("WHISPER_THREADS", "0"))  # 0 = let CTranslate2 decide
@@ -365,12 +380,34 @@ def fit(text, budget_tokens):
     return text if len(text) <= max_chars else text[:max_chars] + "\n[... transcript truncated to fit ...]"
 
 
-def chunk_notes(session_name, chunk, vocab, background=None):
-    background = previously(background)
+# Notes rules added 2026-11-06 after the 11-05 session: a pitch for "this" (elven wine named in the
+# previous chunk) was noted as "smuggled metal" from the previous recap, and "he does one, you take
+# one" (lines of drugs, with a bard playing) became "a round of songs". Tested in scrit-eval: the
+# previous chunk's notes as context fixed the first for every model tried.
+NOTES_RULES = """
+- When the transcript says "it", "this", "that" or "one" without naming the thing, work out what it is from earlier in this segment or from the earlier-in-this-session notes. Never fill it in from the background of earlier sessions. If you cannot tell, say "unclear" instead of guessing.
+- Players joking, making pop-culture references, or describing how something looks is table talk unless a character actually does it in the story.
+- Only note an action as done when the transcript shows a character doing it, not when it is only offered, suggested or joked about."""
+
+
+def earlier_block(earlier):
+    """Previous chunk's notes, so unnamed references ("sell this") resolve to this session's story."""
+    if not earlier:
+        return ""
+    return f"""
+Notes from EARLIER IN THIS SESSION (context only, so you know what is being talked about; do not repeat them):
+<<<
+{earlier.strip()[:3000]}
+>>>
+"""
+
+
+def chunk_notes(session_name, chunk, vocab, background=None, earlier=None):
+    background = previously(background) + earlier_block(earlier)
     budget = OLLAMA_NUM_CTX - 1400 - approx_tokens(background)  # room for instructions + answer
     prompt = f"""You are taking notes on part of a tabletop RPG session recording ("{session_name}"), segment starting at {chunk['start']}.
 {background}
-{GROUNDING}{vocab_rule(vocab)}
+{GROUNDING}{NOTES_RULES}{vocab_rule(vocab)}
 
 Transcript segment:
 {fit(chunk['transcript'], budget)}
@@ -465,7 +502,7 @@ One or two short paragraphs telling what happened, in past tense, third person, 
 - Bulleted, chronological.
 
 ## People & Places
-- NPCs and locations named in the notes, one line each.
+- NPCs and locations named in the notes, one line each. Not the player characters.
 
 ## Loot & Rewards
 - Only items, money or favors the notes say were given, found, bought, taken or lost IN THIS SESSION. An item a character already had, pulls out, uses or looks at is not loot; leave it out.
@@ -482,29 +519,67 @@ def chunk_notes_route():
     chunk = body.get("chunk") or {}
     if not str(chunk.get("transcript", "")).strip():
         return jsonify({"status": "success", "notes": "- (no story events)"})
+    if not NOTES_DURING_SESSION:
+        # Empty notes: the recorder stores nothing and /summarize makes them after Stop.
+        logger.info(f"Notes for chunk {chunk.get('index')} deferred to /summarize (NOTES_DURING_SESSION=0)")
+        return jsonify({"status": "success", "notes": "", "deferred": True})
     vocab = parse_vocab("\n".join(body.get("vocab") or []))
     logger.info(f"Notes for '{body.get('session_name', 'Session')}' chunk {chunk.get('index')} ({approx_tokens(chunk['transcript'])} tokens)")
-    return jsonify({"status": "success", "notes": chunk_notes(body.get("session_name", "Session"), chunk, vocab, body.get("previous_recap"))})
+    return jsonify({"status": "success", "notes": chunk_notes(body.get("session_name", "Session"), chunk, vocab, body.get("previous_recap"),
+                                                             body.get("earlier_notes"))})
 
 
-@app.route("/summarize", methods=["POST"])
-def summarize():
-    meta = request.get_json(silent=True) or {}
-    use_llm(meta)
+def _digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def cached_chunk_notes(name, chunk, vocab, background, earlier):
+    """chunk_notes with a disk cache, so a restarted backend resumes a long /summarize job."""
+    key = _digest(LLM_MODEL.get(), NOTES_RULES, name, chunk.get("transcript"), vocab, background, earlier)
+    path = os.path.join(NOTES_CACHE_DIR, f"{key}.txt")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    text = chunk_notes(name, chunk, vocab, background, earlier)
+    os.makedirs(NOTES_CACHE_DIR, exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+    return text
+
+
+def prune_notes_cache(days=14):
+    if not os.path.isdir(NOTES_CACHE_DIR):
+        return
+    cutoff = time.time() - days * 86400
+    for fn in os.listdir(NOTES_CACHE_DIR):
+        fp = os.path.join(NOTES_CACHE_DIR, fn)
+        try:
+            if os.path.getmtime(fp) < cutoff:
+                os.remove(fp)
+        except OSError:
+            pass
+
+
+def build_recap(meta, progress):
+    """The whole summary job. Returns the /summarize response body."""
     chunks = [c for c in meta.get("chunks", []) if str(c.get("transcript", "")).strip() or c.get("notes")]
-    if not chunks:
-        return jsonify({"status": "error", "error": "No transcript text to summarize"}), 400
     name = meta.get("session_name", "Session")
     vocab = parse_vocab("\n".join(meta.get("vocab") or []))
-    logger.info(f"Summarizing '{name}': {len(chunks)} chunks")
+    logger.info(f"Summarizing '{name}': {len(chunks)} chunks, model {LLM_MODEL.get()}")
+    prune_notes_cache()
 
-    notes = []
-    for c in chunks:
+    notes, earlier = [], None
+    for i, c in enumerate(chunks):
         if c.get("notes"):
             chunk_text = c["notes"]
         else:
             logger.info(f"  notes for chunk {c.get('index')} ({approx_tokens(c['transcript'])} tokens)")
-            chunk_text = chunk_notes(name, c, vocab, meta.get("previous_recap"))
+            t0 = time.time()
+            chunk_text = cached_chunk_notes(name, c, vocab, meta.get("previous_recap"), earlier)
+            logger.info(f"  chunk {c.get('index')} notes in {round(time.time() - t0)} s")
+        earlier = chunk_text
+        progress["done"] = i + 1
         notes.append(f"[{c.get('start', '?')}]\n{chunk_text}")
 
     # Condense in groups until the notes fit comfortably in one final prompt.
@@ -516,18 +591,67 @@ def summarize():
     model = {"whisper": WHISPER_MODEL, "ollama": LLM_MODEL.get()}
     if all(is_no_story(n.split("\n", 1)[-1]) for n in notes):
         logger.info("  every chunk is '(no story events)'; skipping final recap")
-        return jsonify({"status": "success", "summary": NO_STORY, "model": model})
+        return {"status": "success", "summary": NO_STORY, "model": model}
 
     recap = final_recap(meta, fit(scrub_dice("\n\n".join(notes)), notes_budget), vocab)
     if NO_STORY in recap[:40]:
         recap = NO_STORY
-    # Models sometimes open with a sentence before the first heading; drop it.
+    # Models sometimes open with a sentence before the first heading, or wrap the answer in a
+    # code fence (mistral-small3.2); drop both.
+    recap = re.sub(r"^\s*```[a-z]*\s*$", "", recap, flags=re.M | re.I)
     first = recap.find("## ")
     if first > 0:
         recap = recap[first:]
     recap = re.sub(r"\n{3,}", "\n\n", scrub_dice(recap)).strip()
     logger.info(f"Recap done ({len(recap)} chars)")
-    return jsonify({"status": "success", "summary": recap, "model": model})
+    return {"status": "success", "summary": recap, "model": model}
+
+
+# Summary jobs by request digest. A recap with notes made after Stop can take ~2 h; the recorder
+# times out after 60 min and retries the same request, which attaches to the running job here.
+_jobs = {}
+_jobs_lock = threading.Lock()
+JOB_KEEP_S = 6 * 3600
+
+
+def _run_job(job, meta):
+    try:
+        job["result"] = build_recap(meta, job["progress"])
+    except Exception as e:  # reported to the next request for this job
+        logger.exception("summary job failed")
+        job["error"] = str(e)
+    finally:
+        job["finished"] = time.time()
+        job["event"].set()
+
+
+@app.route("/summarize", methods=["POST"])
+def summarize():
+    meta = request.get_json(silent=True) or {}
+    use_llm(meta)
+    chunks = [c for c in meta.get("chunks", []) if str(c.get("transcript", "")).strip() or c.get("notes")]
+    if not chunks:
+        return jsonify({"status": "error", "error": "No transcript text to summarize"}), 400
+    key = _digest(LLM_MODEL.get(), meta)
+    with _jobs_lock:
+        now = time.time()
+        for k in [k for k, j in _jobs.items() if j.get("finished") and now - j["finished"] > JOB_KEEP_S]:
+            del _jobs[k]
+        job = _jobs.get(key)
+        if job is None or job.get("error"):
+            job = {"event": threading.Event(), "progress": {"done": 0, "total": len(chunks)}, "started": now}
+            _jobs[key] = job
+            # Background thread with this request's context (LLM_MODEL is a ContextVar).
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(_run_job, job, meta), daemon=True).start()
+        else:
+            logger.info(f"Summary request attached to running job ({job['progress']['done']}/{job['progress']['total']} chunks)")
+    if not job["event"].wait(SUMMARIZE_WAIT_S):
+        p = job["progress"]
+        return jsonify({"status": "error", "error": f"summary still running ({p['done']}/{p['total']} chunk notes); retry to keep waiting"}), 503
+    if job.get("error"):
+        return jsonify({"status": "error", "error": job["error"]}), 500
+    return jsonify(job["result"])
 
 
 @app.route("/kb/campaigns", methods=["GET"])

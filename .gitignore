@@ -7,3 +7,4 @@ certs/
 logs/
 venv/
 __pycache__/
+notes-cache/
