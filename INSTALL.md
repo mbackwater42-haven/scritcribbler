@@ -134,10 +134,10 @@ The first start downloads the Whisper model (a few hundred MB to ~1.5 GB). Wait 
 Quick check from the recorder machine, once step 6 is done (`-k` skips cert checking, for this test only):
 
 ```bash
-curl -k -H "Authorization: Bearer <BACKEND_TOKEN>" https://<backend-host>:5443/health
+curl -k -H "Authorization: Bearer <BACKEND_TOKEN>" https://<backend-host>:5443/models
 ```
 
-A JSON reply with `"status": "ok"` means TLS, auth and the backend are all working. Without the header you should get `401`.
+A JSON reply with `"status": "success"` and the model names means the network, token and backend are working. Without the header you should get `401`. (`/health` answers without a token, so it only shows that the backend is up.)
 
 ## 6. Install the recorder (on the Foundry host)
 
