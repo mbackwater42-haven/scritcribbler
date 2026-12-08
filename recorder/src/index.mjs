@@ -11,6 +11,8 @@ import { foundryUserId, tokenRoute } from "./livekittoken.mjs";
 import { MAX_BODY as KB_MAX_BODY, createKbRoute } from "./kbproxy.mjs";
 import { Agent, fetch as undiciFetch } from "undici";
 
+// A fresh install has no recordings folder yet; the free-space check needs it to exist.
+fs.mkdirSync(config.recordingsDir, { recursive: true });
 const store = new SessionStore();
 const pipeline = new Pipeline({
   // The GM's story-so-far journal if they keep one, else the most recent earlier recap in

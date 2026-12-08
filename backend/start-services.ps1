@@ -1,13 +1,30 @@
 # Scrit Cribbler service starter - launched at logon via Scheduled Task "ScritCribbler-Startup"
-# Starts Ollama (CPU/Vulkan mode - GTX 1050 Ti CUDA backend crashes, see notes) then the Flask backend.
+# Starts Ollama then the backend. Keep this script in the backend folder, next to app.py and .env.
 
 $ErrorActionPreference = "Continue"
-$logDir = "C:\1\scrit-cribbler-backend\logs"
+$root = $PSScriptRoot
+$logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
-# CUDA_VISIBLE_DEVICES=-1 is set as a persistent User env var (see setup notes) so Ollama
-# falls back to its Vulkan backend instead of crashing on this GPU's CUDA/PTX mismatch.
-$env:CUDA_VISIBLE_DEVICES = "-1"
+# Read one setting from .env (inline comments and quotes stripped), with a default.
+function Get-Setting($name, $default) {
+    $envFile = Join-Path $root ".env"
+    if (Test-Path $envFile) {
+        foreach ($line in Get-Content $envFile) {
+            if ($line -match "^\s*$name\s*=\s*([^#]*)") {
+                $value = $Matches[1].Trim().Trim('"', "'")
+                if ($value) { return $value }
+            }
+        }
+    }
+    return $default
+}
+$model = Get-Setting "OLLAMA_MODEL" "mistral"
+$port = [int](Get-Setting "PORT" "5443")
+
+# Optional workaround: -1 hides NVIDIA GPUs from Ollama, for older cards whose CUDA backend crashes.
+$cuda = Get-Setting "OLLAMA_CUDA_VISIBLE_DEVICES" $null
+if ($cuda) { $env:CUDA_VISIBLE_DEVICES = $cuda }
 
 # --- Start Ollama serve (skip if already running) ---
 $ollamaRunning = Get-NetTCPConnection -LocalPort 11434 -ErrorAction SilentlyContinue
@@ -38,8 +55,8 @@ if (-not $ollamaRunning) {
     if ($ready) {
         try {
             Invoke-WebRequest -Uri "http://localhost:11434/api/generate" -Method Post `
-                -Body '{"model":"mistral","prompt":"Say OK.","stream":false}' `
-                -ContentType "application/json" -TimeoutSec 60 -UseBasicParsing | Out-Null
+                -Body (@{ model = $model; prompt = "Say OK."; stream = $false } | ConvertTo-Json) `
+                -ContentType "application/json" -TimeoutSec 300 -UseBasicParsing | Out-Null
         } catch {
             # If warmup fails, Flask will still work - it just eats the lazy-load
             # cost (and crash risk) on its first real request instead.
@@ -48,12 +65,12 @@ if (-not $ollamaRunning) {
     }
 }
 
-# --- Start backend (HTTPS on 5443 via cheroot; skip if already running) ---
-$backendRunning = Get-NetTCPConnection -LocalPort 5443 -State Listen -ErrorAction SilentlyContinue
+# --- Start backend (HTTPS via cheroot; skip if already running) ---
+$backendRunning = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
 if (-not $backendRunning) {
-    Start-Process -FilePath "C:\1\scrit-cribbler-backend\venv\Scripts\python.exe" `
+    Start-Process -FilePath (Join-Path $root "venv\Scripts\python.exe") `
         -ArgumentList "app.py" `
-        -WorkingDirectory "C:\1\scrit-cribbler-backend" `
+        -WorkingDirectory $root `
         -WindowStyle Hidden `
         -RedirectStandardOutput "$logDir\backend.log" `
         -RedirectStandardError "$logDir\backend.err.log"

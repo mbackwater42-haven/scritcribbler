@@ -43,8 +43,8 @@ export const config = {
   kbGmUserIds: parseIds(process.env.KB_GM_USER_IDS),
   kbWorlds: parseWorlds(process.env.KB_WORLDS),
 
-  recordingsDir: process.env.RECORDINGS_DIR || "/mnt/foundryvtt/data/Data/scrit-cribbler/recordings",
-  recapsDir: process.env.RECAPS_DIR || "/mnt/foundryvtt/data/Data/scrit-cribbler/recaps",
+  recordingsDir: process.env.RECORDINGS_DIR || path.join(ROOT, "data", "recordings"),
+  recapsDir: process.env.RECAPS_DIR || path.join(ROOT, "data", "recaps"),
   chunkSeconds: Number(process.env.CHUNK_SECONDS || 600),
   sampleRate: 16000,
 

@@ -22,10 +22,12 @@ The Foundry **server** records every voice in the LiveKit A/V room (GM and playe
 
 ## Setup
 
+**Installing from scratch? Follow [INSTALL.md](INSTALL.md)** (recorder, backend, certificates, reverse proxy, and the optional campaign knowledge base). The steps below are the settings inside Foundry.
+
 1. Enable the module in your world.
 2. As GM: **Configure Settings → Scrit Cribbler → Recorder token**, and paste `SCRIT_API_TOKEN` from the recorder's `.env`. The token is stored only in that browser.
 3. Optional: change **Recap journal** (default `Session Recaps`).
-4. Recommended: keep a GM-only journal entry named **Story So Far** (name set in settings). Write who the characters are, what they already carry, and the open threads. The summarizer reads it as background, so the recap does not report as new something a character already had. Without it, the previous recap from this world is used instead.
+4. Recommended: keep a GM-only journal entry named **Story So Far** or **The Story So Far** (name set in settings). Write who the characters are, what they already carry, and the open threads. The summarizer reads it as background, so the recap does not report as new something a character already had. Names from it are accepted in the recap. Without it, the previous recap from this world is used instead.
 
 ## Optional: A/V Auto-Join and player tokens
 
@@ -62,7 +64,12 @@ Foundry serves the whole `Data/` folder publicly, so the reverse proxy must bloc
 
 ## Known limitations
 
-- Whisper still mis-hears some words ("song" for "stall"). The transcript keeps them, and the recap may repeat them.
+- Whisper still mis-hears some words, mostly when a mic is quiet ("room pinned" for "rune painted"). The transcript keeps them, and the recap may repeat them.
+- The local 7B summary model sometimes gets an event backwards in the recap even when its notes are right. Reprocess gives a new wording; bigger local models need a stronger GPU.
 - Speech recognition is given at most 40 campaign names: player characters, the tokens on the scene in view, and rare or unusually named items. A longer list made Whisper output the list instead of speech.
 - Speakers are labeled from their Foundry user and assigned character. Two people on one microphone share a label.
 - When one voice reaches two microphones (a player on speakers, or two mics in one room), the extra copy is removed. A copy that Whisper heard differently on each mic can survive.
+
+## License
+
+[MIT](LICENSE). `avautojoin/vendor/` contains livekit-client, under its own license in that folder.
